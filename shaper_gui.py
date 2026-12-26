@@ -1,20 +1,46 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Ограничитель скорости интернета для всей ОС (Windows, WinDivert).
+"""Ограничитель скорости интернета — GUI-версия (Windows).
 
-Запуск двойным кликом: окно UAC -> «Да».
-Ограничение действует, пока открыто окно программы.
+Двойной клик -> UAC -> окно. Лимит ставится на загрузку и отдачу сразу.
+Закрытие окна (или кнопка «Выключить») снимает ограничение.
 """
+
 import ctypes
+import os
+import queue
 import subprocess
 import sys
 import threading
 import time
+import traceback
 import tkinter as tk
-from tkinter import ttk, scrolledtext
+from tkinter import ttk
+
+APP_TITLE = "Ограничитель скорости интернета"
+
+_log_q = queue.Queue()
 
 
-# ---------- права администратора ----------
+# ---------- утилиты ----------
+
+def parse_speed(s):
+    """'5m', '512k', '2g', '100000' -> бит/с."""
+    s = str(s).strip().lower()
+    for suf, mul in (("gbit", 1e9), ("mbit", 1e6), ("kbit", 1e3),
+                     ("g", 1e9), ("m", 1e6), ("k", 1e3)):
+        if s.endswith(suf):
+            return float(s[:-len(suf)]) * mul
+    return float(s)
+
+
+def human(bps):
+    if bps >= 1e9:
+        return f"{bps/1e9:g} Гбит/с"
+    if bps >= 1e6:
+        return f"{bps/1e6:g} Мбит/с"
+    return f"{bps/1e3:g} кбит/с"
+
 
 def is_admin():
     try:
@@ -24,50 +50,42 @@ def is_admin():
 
 
 def elevate_and_exit():
-    params = " ".join(f'"{a}"' for a in sys.argv)
-    ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, None, 1)
+    """Перезапускаем себя с правами администратора (UAC), окно без консоли."""
+    if getattr(sys, "frozen", False) or "__compiled__" in globals():
+        target, args = sys.executable, ""
+    else:
+        target, args = sys.executable, f'"{os.path.abspath(__file__)}"'
+    # SW_HIDE = 0 — окно консоли не мигнёт
+    ctypes.windll.shell32.ShellExecuteW(None, "runas", target, args, None, 0)
     sys.exit(0)
 
 
-# ---------- парсинг скорости ----------
-
-def parse_speed(s):
-    """'10m', '512k', '2g', '100000' -> бит/с."""
-    s = str(s).strip().lower().replace(",", ".")
-    for suf, mul in (("gbit", 1e9), ("mbit", 1e6), ("kbit", 1e3),
-                     ("g", 1e9), ("m", 1e6), ("k", 1e3)):
-        if s.endswith(suf):
-            return float(s[:-len(suf)]) * mul
-    return float(s)
+def repair_windivert_service():
+    """Включаем службу драйвера, если антивирус/оптимизатор её отключил."""
+    for name in ("WinDivert1.4", "WinDivert", "WinDivert14"):
+        try:
+            subprocess.run(["sc", "config", name, "start=", "demand"],
+                           capture_output=True, text=True, timeout=10)
+        except Exception:
+            pass
 
 
-def fmt_human(bps):
-    if bps >= 1e9:
-        return f"{bps/1e9:g} Гбит/с"
-    if bps >= 1e6:
-        return f"{bps/1e6:g} Мбит/с"
-    return f"{bps/1e3:g} кбит/с"
-
-
-# ---------- токен-бакет (ИСПРАВЛЕНО: биты -> байты) ----------
+# ---------- токен-бакет (скорость в БАЙТАХ) ----------
 
 class TokenBucket:
-    """Пропускает трафик ровно с заданной скоростью.
-
-    ВНИМАНИЕ: внутри всё считается в БАЙТАХ, rate_bps переводится в байты/с.
-    Раньше из-за подмены единиц скорость была ровно в 8 раз выше заданной.
-    """
-
     def __init__(self, rate_bps):
-        self.rate = rate_bps / 8.0            # байт в секунду
-        self.capacity = self.rate * 0.2       # всплеск ~200 мс
+        self.rate = float(rate_bps) / 8.0          # байт/с
+        self.capacity = max(self.rate * 0.2, 1.0)  # всплеск на 200 мс
         self.tokens = self.capacity
         self.ts = time.perf_counter()
-        self.cv = threading.Condition()
+        self.lock = threading.Lock()
 
     def take(self, size):
-        with self.cv:
-            while True:
+        size = int(size)
+        if size <= 0:
+            return
+        while True:
+            with self.lock:
                 now = time.perf_counter()
                 self.tokens = min(self.capacity,
                                   self.tokens + (now - self.ts) * self.rate)
@@ -75,66 +93,33 @@ class TokenBucket:
                 if self.tokens >= size:
                     self.tokens -= size
                     return
-                self.cv.wait((size - self.tokens) / self.rate)
+                wait = (size - self.tokens) / self.rate
+            time.sleep(wait)
 
 
-# ---------- починка службы WinDivert (ошибка 1058) ----------
+# ---------- рабочий поток перехвата (как в консольной версии) ----------
 
-def fix_windivert_service(log):
-    for name in ("WinDivert1.4", "WinDivert"):
-        try:
-            r = subprocess.run(["sc", "config", name, "start=", "demand"],
-                               capture_output=True, text=True)
-            if r.returncode == 0:
-                log(f"Служба {name} включена (start=demand).")
-        except Exception as e:
-            log(f"Не удалось настроить службу {name}: {e}")
-
-
-# ---------- перехват трафика ----------
-
-def shape(filter_str, rate_bps, log, stop_event):
+def shape(filt, rate):
     try:
         import pydivert
-    except ImportError:
-        log("Не найден пакет pydivert. Установите: pip install pydivert")
-        return
-
-    bucket = TokenBucket(rate_bps) if rate_bps else None
-    try:
-        with pydivert.WinDivert(filter_str) as w:
-            log(f"Перехват запущен: {filter_str}")
-            while not stop_event.is_set():
-                try:
-                    pkt = w.recv(timeout=1)
-                except Exception:
-                    continue
-                if pkt is None:
-                    continue
+        bucket = TokenBucket(rate) if rate else None
+        with pydivert.WinDivert(filt) as w:
+            for pkt in w:
                 if bucket:
                     bucket.take(len(pkt.raw))
-                try:
-                    w.send(pkt)
-                except Exception:
-                    pass
-    except Exception as e:
-        log(f"[{filter_str}] остановлено: {e}")
+                w.send(pkt)
+    except Exception:
+        _log_q.put(f"[{filt}] остановлено:\n{traceback.format_exc()}")
 
 
-def start_shaping(down_bps, up_bps, log):
-    fix_windivert_service(log)
-    stop_event = threading.Event()
-    jobs = (
-        ("outbound and !loopback and (ip or ipv6)", up_bps),
-        ("inbound and !loopback and (ip or ipv6)", down_bps),
-    )
-    threads = []
-    for filt, rate in jobs:
-        t = threading.Thread(target=shape, args=(filt, rate, log, stop_event),
-                             daemon=True)
-        t.start()
-        threads.append(t)
-    return stop_event
+def run_windows(down_bps, up_bps):
+    repair_windivert_service()
+    filters = ("outbound and !loopback and (ip or ipv6)",
+               "inbound and !loopback and (ip or ipv6)")
+    rates = (float(up_bps) if up_bps else None,
+             float(down_bps) if down_bps else None)
+    for f, r in zip(filters, rates):
+        threading.Thread(target=shape, args=(f, r), daemon=True).start()
 
 
 # ---------- GUI ----------
@@ -142,112 +127,99 @@ def start_shaping(down_bps, up_bps, log):
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("Ограничитель скорости интернета")
-        root.geometry("560x430")
+        root.title(APP_TITLE)
+        root.geometry("640x460")
         root.resizable(False, False)
 
-        frm = ttk.Frame(root, padding=14)
-        frm.pack(fill="both", expand=True)
+        top = ttk.Frame(root, padding=10)
+        top.pack(fill="both", expand=True)
 
-        ttk.Label(frm, text="Скорость (одинаково в обе стороны):",
-                  font=("Segoe UI", 10)).grid(row=0, column=0, sticky="w")
-        self.speed_var = tk.StringVar(value="10m")
-        ttk.Entry(frm, textvariable=self.speed_var, width=14,
-                  font=("Consolas", 11)).grid(row=0, column=1, padx=8, sticky="w")
-        ttk.Label(frm, text="например: 10m, 512k, 2g").grid(row=0, column=2, sticky="w")
+        row = ttk.Frame(top)
+        row.pack(fill="x", pady=2)
+        ttk.Label(row, text="Скорость (одинаково в обе стороны):").pack(side="left")
+        self.entry_common = ttk.Entry(row, width=12)
+        self.entry_common.insert(0, "10m")
+        self.entry_common.pack(side="left", padx=6)
+        ttk.Label(row, text="например: 10m, 512k, 2g").pack(side="left")
 
         self.same_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(frm, text="Одинаково в обе стороны",
+        ttk.Checkbutton(top, text="Одинаково в обе стороны",
                         variable=self.same_var,
-                        command=self.toggle_up).grid(row=1, column=0, columnspan=2,
-                                                     sticky="w", pady=(8, 2))
+                        command=self.toggle_mode).pack(anchor="w", pady=2)
 
-        ttk.Label(frm, text="Отдельно на отдачу (up):").grid(row=2, column=0,
-                                                             sticky="w")
-        self.up_var = tk.StringVar(value="10m")
-        self.up_entry = ttk.Entry(frm, textvariable=self.up_var, width=14,
-                                  font=("Consolas", 11), state="disabled")
-        self.up_entry.grid(row=2, column=1, padx=8, sticky="w", pady=4)
+        self.row_up = ttk.Frame(top)
+        self.row_up.pack(fill="x", pady=2)
+        ttk.Label(self.row_up, text="Отдельно на отдачу (up):").pack(side="left")
+        self.entry_up = ttk.Entry(self.row_up, width=12, state="disabled")
+        self.entry_up.insert(0, "10m")
+        self.entry_up.pack(side="left", padx=6)
 
-        btns = ttk.Frame(frm)
-        btns.grid(row=3, column=0, columnspan=3, pady=12, sticky="w")
-        self.btn_on = ttk.Button(btns, text="Включить ограничение",
-                                 command=self.turn_on)
-        self.btn_on.pack(side="left", padx=(0, 8))
-        self.btn_off = ttk.Button(btns, text="Выключить", command=self.turn_off,
-                                  state="disabled")
-        self.btn_off.pack(side="left")
+        btns = ttk.Frame(top)
+        btns.pack(pady=6)
+        ttk.Button(btns, text="Включить ограничение",
+                   command=self.on_enable).pack(side="left", padx=4)
+        ttk.Button(btns, text="Выключить",
+                   command=self.on_disable).pack(side="left", padx=4)
 
-        self.status_var = tk.StringVar(value="Готово к работе.")
-        ttk.Label(frm, textvariable=self.status_var,
-                  font=("Segoe UI", 10, "bold")).grid(row=4, column=0,
-                                                      columnspan=3, sticky="w")
+        self.status = tk.Label(top, text="Ограничение выключено.",
+                               fg="#555", anchor="w")
+        self.status.pack(fill="x", pady=4)
 
-        ttk.Label(frm, text="Лог:").grid(row=5, column=0, sticky="w", pady=(6, 2))
-        self.log_box = scrolledtext.ScrolledText(frm, height=12, width=66,
-                                                 font=("Consolas", 9),
-                                                 state="disabled")
-        self.log_box.grid(row=6, column=0, columnspan=3, sticky="nsew")
+        ttk.Label(top, text="Лог:").pack(anchor="w")
+        self.log_text = tk.Text(top, height=14, wrap="word", state="disabled")
+        self.log_text.pack(fill="both", expand=True)
 
-        frm.columnconfigure(2, weight=1)
-        frm.rowconfigure(6, weight=1)
+        root.after(100, self._poll_log)
 
-        self.stop_event = None
-        self.log("Учтите: измеритель скорости покажет чуть выше лимита —")
-        self.log("это нормально, сам тест добавляет накладные расходы.")
+    def toggle_mode(self):
+        if self.same_var.get():
+            self.entry_up.config(state="disabled")
+        else:
+            self.entry_up.config(state="normal")
 
-    def log(self, text):
-        self.log_box.configure(state="normal")
-        self.log_box.insert("end", text + "\n")
-        self.log_box.see("end")
-        self.log_box.configure(state="disabled")
+    def log(self, msg):
+        self.log_text.config(state="normal")
+        self.log_text.insert("end", msg + "\n")
+        self.log_text.see("end")
+        self.log_text.config(state="disabled")
 
-    def toggle_up(self):
-        state = "normal" if not self.same_var.get() else "disabled"
-        self.up_entry.configure(state=state)
+    def _poll_log(self):
+        while True:
+            try:
+                self.log(_log_q.get_nowait())
+            except queue.Empty:
+                break
+        self.root.after(100, self._poll_log)
 
-    def turn_on(self):
+    def on_enable(self):
         try:
-            down = parse_speed(self.speed_var.get())
-        except ValueError:
-            self.log("Не понял скорость. Примеры: 10m, 512k, 2g.")
+            down = parse_speed(self.entry_common.get())
+            up = down if self.same_var.get() else parse_speed(self.entry_up.get())
+        except Exception:
+            self.status.config(text="Не понял скорость. Примеры: 10m, 512k, 2g", fg="#a00")
             return
-        up = down if self.same_var.get() else parse_speed(self.up_var.get())
 
-        if self.stop_event is not None:
-            self.stop_event.set()
-            self.stop_event = None
-            time.sleep(0.7)  # даём старым потокам отпустить драйвер
+        self.status.config(text=f"Ограничение включено: {human(down)} вниз, "
+                                f"{human(up)} вверх.", fg="#060")
+        self.log("Внимание: измеритель покажет примерно лимит или чуть ниже — "
+                 "сам тест добавляет накладные расходы.")
+        self.log(f"Включаю: {human(down)} вниз и {human(up)} вверх...")
+        threading.Thread(target=run_windows, args=(down, up), daemon=True).start()
 
-        self.status_var.set(
-            f"Ограничение включено: {fmt_human(down)} вниз, {fmt_human(up)} вверх.")
-        self.log(f"Включаю: {fmt_human(down)} вниз, {fmt_human(up)} вверх...")
-        self.stop_event = start_shaping(down, up, self.log)
-        self.btn_off.configure(state="normal")
-
-    def turn_off(self):
-        if self.stop_event is not None:
-            self.stop_event.set()
-            self.stop_event = None
-        self.status_var.set("Ограничение выключено. Скорость без лимитов.")
-        self.log("Ограничение выключено.")
-        self.btn_off.configure(state="disabled")
-
-    def on_close(self):
-        if self.stop_event is not None:
-            self.stop_event.set()
-        self.root.after(300, self.root.destroy)
+    def on_disable(self):
+        # Снимаем лимиты: закрываем процесс — драйвер отпускается, скорость возвращается
+        self.status.config(text="Ограничение выключено.", fg="#555")
+        os._exit(0)
 
 
 def main():
     if not is_admin():
         elevate_and_exit()
-        return
     root = tk.Tk()
-    app = App(root)
-    root.protocol("WM_DELETE_WINDOW", app.on_close)
+    App(root)
     root.mainloop()
 
 
 if __name__ == "__main__":
     main()
+
